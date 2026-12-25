@@ -1,15 +1,20 @@
 // ==UserScript==
 // @name         🎧 LAXY RECORDS
 // @namespace    local.crack.laxy-records.launcher
-// @version      1.1.1
+// @version      1.1.4
 // @description  분위기별 빠른 음악 선택 · 연속 재생 · 유튜브 링크 복사 및 위치 저장
 // @match        https://crack.wrtn.ai/*
 // @match        https://crack.wrtn.com/*
+// @match        https://laxy-records-api.laxy-music.workers.dev/*
 // @updateURL    https://raw.githubusercontent.com/qwerty1816/laxy-records/main/laxy-records-launcher.user.js
 // @downloadURL  https://raw.githubusercontent.com/qwerty1816/laxy-records/main/laxy-records-launcher.user.js
 // @run-at       document-idle
 // @grant        GM_xmlhttpRequest
 // @grant        GM.xmlHttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM.getValue
+// @grant        GM.setValue
 // @connect      laxy-records-api.laxy-music.workers.dev
 // @noframes
 // ==/UserScript==
@@ -21,10 +26,63 @@
   if (window[INSTANCE]) return;
   window[INSTANCE] = true;
   const SITE = 'https://laxy-records-api.laxy-music.workers.dev/';
+  // Personal playlists stay in this manager's private per-script storage.
+  // The site origin is the only writer; the chat side is read-only.
+  const PERSONAL_KEY = 'laxy.records.personal.lists.v1';
+  const PERSONAL_LIMIT = 5000000;
+  const SITE_ORIGIN = new URL(SITE).origin;
+  function personalGet(){
+    if(typeof GM_getValue==='function')return GM_getValue(PERSONAL_KEY,null);
+    if(typeof GM!=='undefined'&&typeof GM.getValue==='function')return GM.getValue(PERSONAL_KEY,null);
+    throw Error('personal storage not supported');
+  }
+  function personalSet(value){
+    if(typeof GM_setValue==='function')return GM_setValue(PERSONAL_KEY,value);
+    if(typeof GM!=='undefined'&&typeof GM.setValue==='function')return GM.setValue(PERSONAL_KEY,value);
+    throw Error('personal storage not supported');
+  }
+  function cleanPersonal(raw){
+    if(typeof raw!=='string'||raw.length>PERSONAL_LIMIT)throw Error('invalid personal lists');
+    const lists=JSON.parse(raw);
+    if(!Array.isArray(lists))throw Error('invalid personal lists');
+    const validId=id=>typeof id==='string'&&/^(?:[0-9]-[0-9]|yt-[A-Za-z0-9_-]{11})$/.test(id);
+    // Match the site validation. Never copy other localStorage entries.
+    return lists.filter(l=>l&&typeof l.name==='string'&&l.name.trim()&&l.name.length<=100&&
+      Array.isArray(l.ids)&&l.ids.every(validId)).map(l=>({name:l.name,ids:[...new Set(l.ids)]}));
+  }
+  function startPersonalBridge(){
+    let last=null,busy=false,again=false;
+    async function syncPersonal(force=false){
+      if(document.hidden&&!force)return;
+      if(busy){again=true;return;}
+      busy=true;
+      try{
+        const value=JSON.stringify(cleanPersonal(localStorage.getItem('lr-lists')??'[]'));
+        if(value!==last||force){await personalSet(value);last=value;}
+      }catch{}finally{busy=false;if(again){again=false;syncPersonal();}}
+    }
+    // Site save() rerenders #app; refresh immediately after a normal edit.
+    const app=document.getElementById('app');
+    if(app&&typeof MutationObserver!=='undefined')new MutationObserver(()=>syncPersonal()).observe(app,{childList:true});
+    window.addEventListener('storage',e=>{if(e.key==='lr-lists'||e.key===null)syncPersonal(true);});
+    window.addEventListener('focus',()=>syncPersonal(true));
+    window.addEventListener('pageshow',()=>syncPersonal(true));
+    window.addEventListener('pagehide',()=>syncPersonal(true));
+    document.addEventListener('visibilitychange',()=>{if(!document.hidden)syncPersonal(true);});
+    syncPersonal(true);
+    setInterval(()=>syncPersonal(),1500);
+  }
+  if(location.origin===SITE_ORIGIN){
+    if(location.pathname==='/')startPersonalBridge();
+    return;
+  }
   const ID = 'laxy-records-launcher-host';
   const KEY = 'crack.laxy.records.launch.position.v1';
   const CHOICE_KEY = 'crack.laxy.records.quick.choice.v1';
-  const VERSION = '1.1.1';
+  const VERSION = '1.1.4';
+  const UPDATE_URL = 'https://raw.githubusercontent.com/qwerty1816/laxy-records/main/laxy-records-launcher.user.js';
+  const UPDATE_INTERVAL = 30000;
+  const UPDATE_ACK_KEY = 'crack.laxy.records.update.ack.v1';
   const UPDATE_KEY = 'crack.laxy.records.update.seen.'+VERSION;
   const MAX_QUEUE = 50;
   const API = SITE + 'api/tracks';
@@ -42,6 +100,10 @@
   let timer = null, lastPath = '';
   let panel = null, ui = null, catalog = null, selection = null, pending = null, generation = 0;
   let launcherShadow=null,updateNotice=null,noticeShown=false;
+  let personalLists=[],personalState='waiting',personalChoice=-1,personalJob=null,personalLast=-Infinity;
+  let updateDot=null,latestVersion='',updateState='checking',updateJob=null,updateLast=-Infinity;
+  let updateMountAt=0,updateSignalTimer=null,signaledVersion='',ackVersion='';
+  try{ackVersion=localStorage.getItem(UPDATE_ACK_KEY)||'';}catch{}
 
   const clamp = (v, low, high) => Math.min(high, Math.max(low, v));
   function limits() {
@@ -93,7 +155,7 @@
     e.stopPropagation();
   }
   // Use the public, read-only catalog; never send room IDs, chat text, or account data.
-  // Persist only the launcher position, chosen category/mode, and update notice seen flag.
+  // Chat localStorage contains only position, category/mode, and update acknowledgement flags.
   function readChoice() {
     try {
       const p=JSON.parse(localStorage.getItem(CHOICE_KEY)||'{}');
@@ -125,7 +187,7 @@
         if(typeof video!=='string'||!VIDEO_ID.test(video))continue;
         const prev=map.get(video),c=cats(t.c);
         if(prev)prev.c=[...new Set([...prev.c,...c])];
-        else map.set(video,{video,t:clean(t.t),a:clean(t.a),c});
+        else map.set(video,{id:seed&&typeof t.id==='string'&&/^[0-9]-[0-9]$/.test(t.id)?t.id:'yt-'+video,video,t:clean(t.t),a:clean(t.a),c});
       }
     }
     for(const o of data.overrides){
@@ -175,8 +237,16 @@
     });
     return {promise,cancel(){finish?.(Error('cancelled'));try{abort();}catch{}}};
   }
-  function queueFor(tracks,cat,mode) {
-    let q=tracks.filter(t=>t.c.includes(cat)).reverse();
+  function playablePersonal(list,tracks){
+    if(!list)return [];
+    const byId=new Map();
+    for(const t of tracks){byId.set(t.id,t);byId.set('yt-'+t.video,t);}
+    const seen=new Set(),q=[];
+    for(const id of list.ids){const t=byId.get(id);if(t&&!seen.has(t.video)){seen.add(t.video);q.push(t);}}
+    return q;
+  }
+  function queueFor(tracks,cat,mode,list=null) {
+    let q=list?playablePersonal(list,tracks):tracks.filter(t=>t.c.includes(cat)).reverse();
     const total=q.length;
     if(mode!=='ordered'){
       for(let i=q.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[q[i],q[j]]=[q[j],q[i]];}
@@ -202,6 +272,85 @@
     a.target='_blank';a.rel='noopener noreferrer';a.referrerPolicy='no-referrer';
     return a;
   }
+  // Read only the version metadata from our public GitHub file. Never execute the fetched code.
+  function compareVersion(a,b){
+    const aa=a.split('.').map(Number),bb=b.split('.').map(Number);
+    for(let i=0;i<3;i++){const d=aa[i]-bb[i];if(d)return d;}
+    return 0;
+  }
+  function readRemoteVersion(code){
+    const header=code.slice(0,8192).match(/^\s*\/\/ ==UserScript==[\s\S]*?^\/\/ ==\/UserScript==/m)?.[0];
+    if(!header||!/^\s*\/\/\s*@namespace\s+local\.crack\.laxy-records\.launcher\s*$/m.test(header))throw Error('invalid metadata');
+    const v=header.match(/^\s*\/\/\s*@version\s+(\d{1,8}\.\d{1,8}\.\d{1,8})\s*$/m)?.[1];
+    if(!v)throw Error('invalid version');return v;
+  }
+  function newerVersion(){return latestVersion&&compareVersion(latestVersion,VERSION)>0?latestVersion:'';}
+  function clearDockSignal(){
+    if(updateSignalTimer!==null)clearTimeout(updateSignalTimer);
+    updateSignalTimer=null;
+    if(link&&signaledVersion){
+      link.classList.remove('laxy-records-update-'+signaledVersion.replace(/\./g,'-'));
+      link.removeAttribute('data-laxy-update-version');
+    }
+    signaledVersion='';
+  }
+  function acknowledgeVersion(version){
+    if(!version||ackVersion===version)return;
+    ackVersion=version;
+    try{localStorage.setItem(UPDATE_ACK_KEY,version);}catch{}
+  }
+  function syncDockSignal(){
+    const version=newerVersion();
+    if(!link||!version||ackVersion===version){clearDockSignal();return;}
+    if(panel&&!panel.hidden){acknowledgeVersion(version);clearDockSignal();return;}
+    if(document.hidden||!isChat()||!host?.isConnected)return;
+    if(signaledVersion===version||updateSignalTimer!==null)return;
+    clearDockSignal();
+    const target=link,mounted=host;
+    // Same startup delay and versioned class contract used by Scene Controller / Pocket Memo.
+    updateSignalTimer=setTimeout(()=>{
+      updateSignalTimer=null;
+      if(link!==target||host!==mounted||!mounted.isConnected||document.hidden||!isChat()||
+        newerVersion()!==version||ackVersion===version)return;
+      if(panel&&!panel.hidden){acknowledgeVersion(version);return;}
+      signaledVersion=version;
+      target.classList.add('laxy-records-update-'+version.replace(/\./g,'-'));
+      target.setAttribute('data-laxy-update-version',version);
+    },Math.max(0,12000-(Date.now()-updateMountAt)));
+  }
+  function renderUpdateInfo(){
+    const version=newerVersion();
+    if(updateDot)updateDot.hidden=!version;
+    if(ui){
+      ui.versionText.textContent='LAXY RECORDS · '+VERSION+(version?' · 새 버전':
+        updateState==='failed'?' · 확인 실패':updateState==='ok'?' · 최신 버전':' · 업데이트 확인 중');
+      ui.updateBox.hidden=!version;
+      ui.updateText.textContent=version?'v'+version+' 새 버전 출시':'';
+    }
+    syncDockSignal();
+  }
+  async function checkRemoteUpdate(){
+    if(updateJob||document.hidden||!isChat()||!host?.isConnected||Date.now()-updateLast<UPDATE_INTERVAL)return;
+    updateLast=Date.now();
+    const controller=new AbortController(),job={controller};updateJob=job;
+    const deadline=setTimeout(()=>controller.abort(),12000);
+    try{
+      const fetched=await fetch(UPDATE_URL+'?t='+updateLast,{cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer',
+        redirect:'error',signal:controller.signal});
+      if(!fetched.ok)throw Error('version check failed');
+      const version=readRemoteVersion(await fetched.text());
+      if(updateJob!==job)return;
+      if(latestVersion!==version)clearDockSignal();
+      latestVersion=version;updateState='ok';
+    }catch{
+      if(updateJob!==job)return;
+      // Keep a confirmed available update during transient network failures.
+      updateState='failed';
+    }finally{
+      clearTimeout(deadline);
+      if(updateJob===job){updateJob=null;renderUpdateInfo();}
+    }
+  }
   // One notice per release, per origin/browser storage. No catalog request or chat data access.
   function closeUpdate(){
     if(!updateNotice)return;
@@ -221,12 +370,13 @@
       '랜덤 한 곡 · 랜덤 연속 · 순서대로 재생',
       '연속 재생은 최대 50곡 (랜덤은 해당 분위기 전체에서 선곡)',
       '유튜브에서 듣기 · 재생 링크 복사',
-      '전체 사이트 바로가기 · 백그라운드 재생 안내'
+      '전체 사이트 바로가기 · 백그라운드 재생 안내',
+      '새 버전 자동 감지 · 헤드폰 알림점 및 조아바 알림 연동',
+      'MY RECORDS · 내 재생목록 바로 듣기 (같은 브라우저에서 사이트를 한 번 열어 주세요)'
     ])changes.append(make('li','',message));
-    const end=make('p','update-end','오늘도 그남과 행복한 하루 보내😘❤️');
     const ok=btn('update-ok','확인',closeUpdate);
     card.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();e.stopPropagation();closeUpdate();}});
-    card.append(top,heading,intro,changes,end,ok);
+    card.append(top,heading,intro,changes,ok);
     launcherShadow.append(card);
     updateNotice=card;noticeShown=true;
     // Mark on display, not on dismissal, so even reloading before pressing OK cannot repeat it.
@@ -236,11 +386,30 @@
     panel=make('section','quick-panel');panel.hidden=true;
     panel.setAttribute('role','dialog');panel.setAttribute('aria-label','LAXY RECORDS 빠른 음악 선택');
     const header=make('div','quick-top');
-    const title=make('div','quick-title');title.append(make('strong','','MIDNIGHT VINYL'),make('span','','LAXY RECORDS · '+VERSION));
+    const title=make('div','quick-title'),versionText=make('span','','LAXY RECORDS · '+VERSION);
+    title.append(make('strong','','MIDNIGHT VINYL'),versionText);
     const close=btn('quick-close','×',()=>closePanel(true));close.setAttribute('aria-label','닫기');
     header.append(title,close);
+    const updateBox=make('div','new-version-box');updateBox.hidden=true;
+    const updateText=make('strong','','');updateBox.setAttribute('role','status');
+    const updateLink=externalLink('new-version-link','업데이트하기 ↗',UPDATE_URL);
+    updateBox.append(updateText,updateLink);
     const label=make('div','quick-label','지금 어떤 분위기야?');
     const moods=make('div','mood-grid');moods.setAttribute('aria-label','분위기 선택');
+    const personalSection=make('div','personal-section');
+    const personalToggle=btn('personal-toggle','MY RECORDS · 내 재생목록 ▾',()=>{
+      personalBody.hidden=!personalBody.hidden;personalToggle.setAttribute('aria-expanded',String(!personalBody.hidden));
+      renderPersonal();
+      if(!personalBody.hidden)loadPersonal(true);
+    });
+    personalToggle.setAttribute('aria-expanded','false');
+    const personalBody=make('div','personal-body');personalBody.hidden=true;
+    const personalStatus=make('div','personal-status');
+    personalStatus.setAttribute('role','status');
+    const personalItems=make('div','personal-items');
+    const personalSite=externalLink('personal-site','랙시레코드에서 내 플리 연결 · 관리 ↗',SITE);
+    personalBody.append(personalStatus,personalItems,personalSite);
+    personalSection.append(personalToggle,personalBody);
     const modeLabel=make('div','quick-label','재생 방식');
     const modebox=make('div','mode-grid');
     const modeButtons=modes.map((mode,i)=>{
@@ -274,12 +443,12 @@
       make('p','','갤럭시에서 재생이 끊긴다면: 링크 복사 → 파이어폭스(Firefox) 앱 열기 → 주소창에 붙여넣기 → 유튜브에서 재생. 테스트에서 재생이 유지된 사례가 있었어요.'),
       make('p','','기기·브라우저·계정 요금제와 유튜브 정책에 따라 재생 가능 여부가 달라요. 이 확프는 공식 유튜브 페이지를 연결하며 백그라운드 재생을 보장하지 않아요. 유튜브 임시 재생목록의 제한을 고려해 연속 재생은 최대 50곡이에요.'));
     details.append(body);
-    panel.append(header,label,moods,modeLabel,modebox,status,result,row,manual,live,bottom,details);
+    panel.append(header,updateBox,label,moods,personalSection,modeLabel,modebox,status,result,row,manual,live,bottom,details);
     shadow.append(panel);
-    ui={moods,modeButtons,status,result,song,meta,reroll,play,copy,manual,live,refresh,close};
+    ui={moods,personalToggle,personalBody,personalStatus,personalItems,modeButtons,status,result,song,meta,reroll,play,copy,manual,live,refresh,close,versionText,updateBox,updateText,updateLink};
     link.setAttribute('aria-expanded','false');
     panel.addEventListener('keydown',e=>{if(e.key==='Escape'){e.stopPropagation();e.preventDefault();closePanel(true);}});
-    renderChoice();
+    renderChoice();renderUpdateInfo();
   }
   function renderMoods(){
     if(!ui)return;
@@ -287,7 +456,7 @@
     for(const c of catalog?.categories||[]){
       const count=catalog.tracks.filter(t=>t.c.includes(c.index)).length;
       const b=btn('mood-button',undefined,()=>{
-        if(choice.cat!==c.index){choice.cat=c.index;saveChoice();selectQueue();renderChoice();}
+        if(personalChoice>=0||choice.cat!==c.index){personalChoice=-1;choice.cat=c.index;saveChoice();selectQueue();renderChoice();renderPersonal();}
       });
       b.dataset.category=c.index;
       b.style.setProperty('--mood',c.color);
@@ -297,13 +466,65 @@
       b.append(icon,info);b.disabled=count===0;ui.moods.append(b);
     }
   }
+  function renderPersonal(){
+    if(!ui)return;
+    const active=personalLists[personalChoice];
+    ui.personalToggle.textContent=active?'MY RECORDS · '+active.name+(ui.personalBody.hidden?' ▾':' ▴'):
+      'MY RECORDS · 내 재생목록'+(personalState==='ready'?' '+personalLists.length+'개':'')+(ui.personalBody.hidden?' ▾':' ▴');
+    ui.personalToggle.setAttribute('aria-pressed',String(!!active));
+    ui.personalStatus.textContent=personalState==='waiting'?'내 재생목록을 확인하는 중…':
+      personalState==='unlinked'?'처음 한 번, 같은 브라우저에서 아래 사이트를 열어 주세요.':
+      personalState==='unsupported'?'이 확프 관리자의 개인 목록 저장 기능을 사용할 수 없어요. 전체 사이트에서 이용해 주세요.':
+      personalState==='failed'?'내 재생목록을 불러오지 못했어요. 사이트를 다시 열어 주세요.':
+      personalLists.length?'사이트에서 저장한 개인 목록 · 숨김·삭제곡은 재생에서 제외돼요.':'아직 저장한 개인 재생목록이 없어요.';
+    ui.personalItems.replaceChildren();
+    if(ui.personalBody.hidden||personalState!=='ready')return;
+    personalLists.forEach((l,i)=>{
+      const b=btn('personal-item',undefined,()=>{
+        personalChoice=i;ui.personalBody.hidden=true;ui.personalToggle.setAttribute('aria-expanded','false');
+        selectQueue();renderChoice();renderPersonal();
+      });
+      b.append(make('span','personal-name',l.name),make('small','personal-count',
+        catalog?playablePersonal(l,catalog.tracks).length+' / '+l.ids.length+'곡':l.ids.length+'곡'));
+      b.setAttribute('aria-pressed',String(i===personalChoice));
+      ui.personalItems.append(b);
+    });
+  }
+  function applyPersonal(state,lists){
+    if(state===personalState&&JSON.stringify(lists)===JSON.stringify(personalLists))return;
+    const previous=personalLists[personalChoice];
+    personalLists=lists;personalState=state;
+    if(previous){
+      // Keep a changed list by name only if it is unambiguous. Never select an unrelated list.
+      const matches=lists.map((l,i)=>l.name===previous.name?i:-1).filter(i=>i>=0);
+      personalChoice=matches.length===1?matches[0]:-1;
+      selectQueue();renderChoice();
+    }else personalChoice=-1;
+    renderPersonal();
+  }
+  async function loadPersonal(force=false){
+    if(!ui||!panel||panel.hidden||personalJob||(!force&&Date.now()-personalLast<3000))return;
+    personalLast=Date.now();
+    const job={};personalJob=job;
+    let state='ready',lists=[];
+    try{
+      if(typeof GM_getValue!=='function'&&(typeof GM==='undefined'||typeof GM.getValue!=='function'))state='unsupported';
+      else{
+        const raw=await personalGet();
+        if(raw===null||raw===undefined)state='unlinked';
+        else lists=cleanPersonal(raw);
+      }
+    }catch{state='failed';}
+    if(personalJob!==job||!ui||!panel||panel.hidden)return;
+    personalJob=null;applyPersonal(state,lists);
+  }
   function selectQueue(){
-    selection=catalog?queueFor(catalog.tracks,choice.cat,choice.mode):null;
+    selection=catalog?queueFor(catalog.tracks,choice.cat,choice.mode,personalLists[personalChoice]||null):null;
     if(ui){ui.live.textContent='';ui.manual.hidden=true;ui.manual.value='';}
   }
   function renderChoice(){
     if(!ui)return;
-    for(const b of ui.moods.children)b.setAttribute('aria-pressed',String(Number(b.dataset.category)===choice.cat));
+    for(const b of ui.moods.children)b.setAttribute('aria-pressed',String(personalChoice<0&&Number(b.dataset.category)===choice.cat));
     for(const b of ui.modeButtons){
       b.setAttribute('aria-pressed',String(b.dataset.mode===choice.mode));
       b.disabled=!catalog;
@@ -313,7 +534,7 @@
     if(ready)ui.play.href=q.url;else ui.play.removeAttribute('href');
     ui.result.hidden=!q;
     ui.reroll.hidden=!ready||choice.mode==='ordered'||q.total<2;
-    ui.song.textContent=ready?q.q[0].t+(q.q[0].a?' · '+q.q[0].a:''):'선택한 분위기에 등록된 곡이 없어요.';
+    ui.song.textContent=ready?q.q[0].t+(q.q[0].a?' · '+q.q[0].a:''):personalChoice>=0?'재생할 수 있는 개인 목록 음악이 없어요.':'선택한 분위기에 등록된 곡이 없어요.';
     ui.meta.textContent=ready?(choice.mode==='one'?'랜덤 한 곡 · 링크 복사와 듣기는 같은 곡':
       (q.q.length+'곡 연속 재생'+(q.total>MAX_QUEUE?' (최대 '+MAX_QUEUE+'곡)':'')+' · 첫 곡')):'';
   }
@@ -321,14 +542,14 @@
     if(!panel||panel.hidden)return;
     const token=++generation;
     pending?.cancel();
-    catalog=null;selection=null;renderMoods();selectQueue();renderChoice();
+    catalog=null;selection=null;renderMoods();selectQueue();renderChoice();renderPersonal();loadPersonal(true);
     ui.status.textContent='음악 목록을 불러오는 중…';ui.refresh.disabled=true;
     const request=requestCatalog();pending=request;
     request.promise.then(data=>{
       if(token!==generation||!panel||panel.hidden)return;
       catalog=data;pending=null;
       ui.status.textContent='공용 음악 '+catalog.tracks.length+'곡 · 최신 목록';
-      renderMoods();selectQueue();renderChoice();
+      renderMoods();selectQueue();renderChoice();renderPersonal();
       ui.refresh.disabled=false;
     }).catch(()=>{
       if(token!==generation||!panel||panel.hidden)return;
@@ -340,6 +561,9 @@
     if(!panel||!panel.hidden)return;
     closeUpdate();
     panel.hidden=false;link.setAttribute('aria-expanded','true');
+    personalLists=[];personalState='waiting';personalChoice=-1;personalLast=-Infinity;
+    ui.personalBody.hidden=true;ui.personalToggle.setAttribute('aria-expanded','false');
+    renderUpdateInfo();checkRemoteUpdate();
     document.addEventListener('pointerdown',outside,true);
     loadCatalog();
   }
@@ -350,6 +574,7 @@
   function closePanel(focus){
     if(!panel||panel.hidden)return;
     generation++;pending?.cancel();pending=null;catalog=null;selection=null;
+    personalJob=null;personalLists=[];personalChoice=-1;personalState='waiting';
     panel.hidden=true;link?.setAttribute('aria-expanded','false');
     document.removeEventListener('pointerdown',outside,true);
     if(focus)link?.focus({preventScroll:true});
@@ -384,6 +609,9 @@
       .headphone{position:relative;display:block;width:28px;height:28px;padding:0;border-radius:50%;background:#4a303b;border:1px solid #b47d8d;box-shadow:0 1px 4px #0004;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;outline:none}
       .headphone:focus-visible{outline:2px solid #e9a9bb;outline-offset:2px}
       .headphone.moving{cursor:grabbing;box-shadow:0 0 0 2px #f2bdcc88}
+      .laxy-update-dot{position:absolute;right:-2px;top:-2px;width:8px;height:8px;background:#ff5579;border:1px solid #3e2633;border-radius:50%;pointer-events:none;z-index:2}
+      .new-version-box{display:flex;align-items:center;justify-content:space-between;gap:6px;background:#503044;border:1px solid #a46f82;border-radius:8px;padding:7px 8px;margin-bottom:8px;color:#ffe2ee;font-size:11px}
+      .quick-panel .new-version-link{min-height:29px;white-space:nowrap;padding:4px 8px;background:#85485f;border-color:#be8299;font-size:11px;color:#fff3f8}
       .band{position:absolute;left:5px;top:4px;width:16px;height:15px;border:2.4px solid #f3b9c7;border-bottom:0;border-radius:10px 10px 2px 2px;box-shadow:inset 0 1px 0 #fadce044;pointer-events:none}
       .cup{position:absolute;top:12px;width:6px;height:10px;border-radius:3px;background:linear-gradient(90deg,#d18b9e,#f6cbd5);border:1px solid #f3c4d1;pointer-events:none}
       .left{left:4px}.right{right:4px;transform:scaleX(-1)}
@@ -420,6 +648,16 @@
       .manual-link{display:block;width:100%;padding:7px;border:1px solid #8c6273;background:#30262e;border-radius:5px;margin-top:6px;font-size:16px!important}
       .quick-message:empty{display:none}
       .quick-message{font-size:11px;color:#f1b9d0;margin-top:5px}
+      .personal-section{margin-top:7px}
+      .quick-panel .personal-toggle{display:block;width:100%;text-align:left;min-height:34px;font-size:12px;font-weight:650;color:#f0c6d5;overflow-wrap:anywhere}
+      .quick-panel .personal-toggle[aria-pressed=true],.quick-panel .personal-item[aria-pressed=true]{background:#654052;border-color:#c38a9f}
+      .personal-body{padding:7px 0 2px}
+      .personal-status{color:#d2b3c2;font-size:11px;margin:0 0 5px}
+      .personal-items{display:grid;gap:4px;max-height:170px;overflow:auto;overscroll-behavior:contain}
+      .quick-panel .personal-item{display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;min-height:33px;padding:5px 7px;font-size:12px}
+      .personal-name{min-width:0;overflow-wrap:anywhere}
+      .personal-count{white-space:nowrap;flex:none;color:#d2b3c2;font-size:10px}
+      .quick-panel .personal-site{font-size:11px;min-height:30px;margin-top:5px;padding:5px}
       .quick-bottom{display:flex;align-items:stretch;gap:6px;margin-top:8px}
       .quick-bottom>*{flex:1;min-width:0;font-size:11px!important;color:#e0bdcb!important}
       .quick-panel .quick-site,.quick-panel .quick-refresh{background:#2b222a;padding:5px;min-height:30px}
@@ -434,7 +672,6 @@
       .update-notice p{margin:6px 0;color:#dec4cf}
       .update-list{margin:11px 0;padding:10px 10px 10px 25px;background:#30252e;border:1px solid #573c4b;border-radius:8px;color:#f1dce5;font-size:12px}
       .update-list li+li{margin-top:5px}
-      .update-notice .update-end{font-size:12px;margin:8px 0 12px;color:#f1b9d0}
       .update-ok{display:block;width:100%;min-height:40px;padding:8px;border:1px solid #be8299;background:#85485f;color:#fff3f8;border-radius:7px;font:700 13px system-ui;cursor:pointer;touch-action:manipulation}
       .update-ok:focus-visible{outline:2px solid #f3b9c7;outline-offset:2px}
 
@@ -448,6 +685,8 @@
       const el = document.createElement('span');
       el.className = cls; el.setAttribute('aria-hidden', 'true'); link.append(el);
     }
+    updateDot=make('span','laxy-update-dot');updateDot.hidden=true;updateDot.setAttribute('aria-hidden','true');link.append(updateDot);
+    updateMountAt=Date.now();
     shadow.append(style, link);
     attachPanel(shadow);
     document.body.append(host);
@@ -487,7 +726,7 @@
     link.addEventListener('lostpointercapture', e => finish(e,false));
     link.addEventListener('click', e => {
       e.stopPropagation();
-      if (blockClick) { e.preventDefault(); blockClick=false; return; }
+      if (blockClick && e.isTrusted!==false) { e.preventDefault(); blockClick=false; return; }
       blockClick=false;
       if (panel?.hidden) openPanel(); else closePanel(true);
     });
@@ -496,8 +735,9 @@
   }
   function unmount() {
     stopHold(); gesture=null; blockClick=false;
-    closePanel(false);closeUpdate();
-    host?.remove(); host=null; link=null; panel=null; ui=null;launcherShadow=null;
+    closePanel(false);closeUpdate();clearDockSignal();
+    if(updateJob){updateJob.controller.abort();updateJob=null;}
+    host?.remove(); host=null; link=null; panel=null; ui=null;launcherShadow=null;updateDot=null;
   }
   function sync() {
     const path = location.pathname;
@@ -505,17 +745,20 @@
     if (path!==lastPath){ if(panel&&!panel.hidden)closePanel(false);closeUpdate(); }
     if (!host?.isConnected) { if (host) unmount(); mount(); }
     lastPath=path;
-    maybeShowUpdate();
+    maybeShowUpdate();renderUpdateInfo();checkRemoteUpdate();
   }
-  // Only read the pathname and own host once per second; no chat content or network access.
+  // Check only pathname and own host each second; the public version request is throttled to 30s.
   function tick() {
-    if (!document.hidden && (location.pathname!==lastPath || (isChat()&&!host?.isConnected))) sync();
+    if(document.hidden)return;
+    if(location.pathname!==lastPath||(isChat()&&!host?.isConnected))sync();
+    else if(isChat()&&host?.isConnected){checkRemoteUpdate();syncDockSignal();loadPersonal();}
   }
   window.addEventListener('resize', restore, {passive:true});
   window.addEventListener('orientationchange', restore, {passive:true});
   window.addEventListener('popstate', sync);
   window.addEventListener('pageshow', sync);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
+  window.addEventListener('focus',()=>{if(!document.hidden){sync();loadPersonal(true);}});
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) {sync();loadPersonal(true);} });
   if (document.readyState==='loading') document.addEventListener('DOMContentLoaded',sync,{once:true});
   else sync();
   setInterval(tick, 1000);
